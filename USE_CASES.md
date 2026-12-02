@@ -2,8 +2,9 @@
 
 > **Validation basis:** every statement below was verified with the automated labs in this repository
 > (`t15.py`, `t18.py`, `t19.py`, `t29.py`). The labs ran against a Cortex Cloud tenant with
-> **cortexcli v0.111.0** (AppSec module 0.873.0) and Terraform 1.17. Lab results are quoted per use case.
-> See [README.md](README.md) for how to re-run them.
+> **cortexcli v0.111.0** (AppSec module 0.873.0) and Terraform 1.17, with full debug logging
+> (`LOG_LEVEL=DEBUG` + `cortexcli --log --log-level debug`) captured for every scan. Lab results and debug
+> evidence are quoted per use case. See [README.md](README.md) for how to re-run them.
 
 ## Common prerequisites and behaviour (applies to all use cases)
 
@@ -23,14 +24,25 @@
 - **Boolean flags take no separate value.**
   - Write `--deep-analysis`, `--download-external-modules`, `--eval-tf-plan-after-unknown`, or the `=true`
     form, e.g. `--deep-analysis=true`.
-  - `--deep-analysis true` breaks the command: `true` ends flag parsing, every later flag is ignored, and the
-    CLI fails with ``Input `repo-id` is missing`` (exit 2).
+  - `--deep-analysis true` breaks the command **silently or loudly**: `true` ends flag parsing and every
+    later flag (`--repo-id`, `--branch`, `--output-file-path`, …) is ignored without warning. Observed
+    outcomes on v0.111 (both in the T19 lab):
+    - the platform rejects the scan: ``ERROR: Input `repo-id` is missing`` (exit 2), or
+    - the scan proceeds **without** the ignored flags, reports `AppSec rules → 0`, writes no results file
+      and **exits 0** — a green pipeline with zero rules evaluated (silent gate bypass).
+    Treat `AppSec rules → 0` in any CI log as a broken gate, not a clean result.
 - **The Terraform plan framework is `terraformplan`** (case-insensitive). `terraform_plan` is rejected with
   `Invalid configuration — framework.0: Input should be 'TERRAFORM', 'TERRAFORMPLAN', …` (exit 2).
 - **`--soft-fail` is a global flag:** `cortexcli --soft-fail code scan …`. Placed after `code scan`, it fails
   with `flag provided but not defined: -soft-fail`.
 - **macOS runners:** the bundled scanner may fail to load CA certificates (`pygit2 … OpenSSL error`). Export
   `SSL_CERT_FILE=/etc/ssl/cert.pem`.
+- **Debug logs for support cases:** `cortexcli --log --log-level debug` (global flags, before `code scan`)
+  writes the Go wrapper's log to `~/.cortexcli/cortexcli-log/cortexcli-<id>.log`. Setting the environment
+  variable `LOG_LEVEL=DEBUG` additionally makes the embedded scanner print its checkov-style debug log
+  (graph construction, assets, rule evaluation) to stderr. The labs archive both per scan under
+  `labs/tXX/.ci/pipeline-<id>/<job>/` (`job.log`, `wrapper-debug.log`), which is where the proof quoted in
+  this document comes from.
 - **Output:**
   - Blocking policies are printed as `✗ Block due to AppSec Policies: Policy: <name> | Condition: … | Findings: N`.
   - In `--output json`, each finding carries `policy_matches: [{"id": "<policy id>", "is_blocked": true|false}]`.
@@ -68,6 +80,24 @@ match blocks or is only reported. The CLI flags below then narrow that set furth
 
 **To find the built-in families to skip:** run one baseline scan and collect the distinct prefixes of every
 non-`APPSEC_CUSTOM_*` `check_id`.
+
+> **Proof (from the validated lab run and its debug logs):**
+>
+> - `--rule-metadata-filter rule.label=t15_prod_gate` kept exactly the two labelled rules (both still
+>   blocking, exit 1) while the tenant's 29 other custom-rule findings disappeared; the scanner debug log
+>   shows the filter entering the scan start as `'rule_labels': ['t15_prod_gate']`.
+> - The same job still reported 14 built-in findings — built-in rules are not filtered by this flag.
+> - `--skip-rule "APPSEC2_AWS_*,APPSEC_AWS_*"` left 0 built-in findings; the debug log records the internal
+>   translation, `should_skip_check CKV_AWS_103: True` (×72) — each `APPSEC_*` family maps to checkov
+>   `CKV_*` checks inside the scanner.
+> - `--skip-rule 'APPSEC*'` produced **0 findings of any kind** and exit 0 — the gate never fires.
+> - After-unknown: without the flag, the rotation rule flagged `aws_kms_key.s3` (a false positive, the
+>   value is `known after apply`); with `--eval-tf-plan-after-unknown`, with
+>   `CORTEX_CODE_EVAL_TF_PLAN_AFTER_UNKNOWN=true` and with legacy `EVAL_TF_PLAN_AFTER_UNKNOWN=true` the
+>   false positive cleared in three separate scans.
+> - `--framework terraformplan` also restricts the scanners: the debug log shows `skipping scanner SECRETS
+>   due to --framework/--skip-framework filters (allow=['TERRAFORMPLAN'])`. Add a separate pass without
+>   `--framework` if secrets scanning is required.
 
 ### Required AppSec Policies
 
@@ -159,7 +189,7 @@ Reference Documentation:
 **Requirement:** Resolve relationships across resources in Terraform plans (e.g., Redis cache ↔ diagnostic
 settings) so findings are not missed (TAC 04186936).
 
-**Current Status:** ⚠️ **Partially Supported** (validated: `t18.py`, 6/8 checks pass; the 2 failures are the
+**Current Status:** ⚠️ **Partially Supported** (validated: `t18.py`, 8/10 checks pass; the 2 failures are the
 cross-module relationship gap)
 
 TAC 04186936 is an RFE, previously Prisma Cloud PANWRFE-I-1429. It reports two symptoms, which behave
@@ -170,17 +200,43 @@ differently in cortexcli v0.111:
 | 1. "Unable to scan nested modules → false negatives on Redis cache" | ✅ **Resolved.** See below |
 | 2. "Unable to discover relationships between Redis cache and diagnostic settings" | ⚠️ **Resolved only when both resources are in the same module.** See below |
 
+All scans were re-validated with full debug logging (`LOG_LEVEL=DEBUG` for the embedded scanner plus
+`cortexcli --log --log-level debug`); the evidence quoted below is from those logs and from the JSON
+results, archived per scan under `labs/t18/.ci/pipeline-<id>/<job>/`.
+
 ### Symptom 1: nested modules are scanned (resolved)
 
 - **Local modules:** Redis caches in nested local modules are scanned in every mode: plan, plan + enrichment,
   directory, with or without `--deep-analysis`.
+
+  > **Proof:** the connection rule and built-in rules report findings on
+  > `module.platform.module.redis_unmonitored.azurerm_redis_cache.this` (two module levels deep) in every
+  > mode, and the debug logs list every nested resource as a scanned asset
+  > (`generate_asset_strong_id: module.platform.module.…`).
 - **Module variables:** values passed through module variables are resolved. The built-in public network
   access rule (`APPSEC_AZURE_89`) fires on a nested cache whose `public_network_access_enabled = true` comes
   from a module variable, and only on that cache.
-- **External modules:** `--download-external-modules` downloads registry and Git modules to `.external_modules`
-  (or `--external-modules-download-path`), **including modules nested inside them**. Their resources are then
-  scanned. Validated with `--directory` scans and the registry module `claranet/redis/azurerm`, which nests
+
+  > **Proof:** lab check "Nested modules are scanned …" passes in all five modes; `results.json` shows
+  > `APPSEC_AZURE_89` on `redis_unmonitored` only, although all five caches share the same module code and
+  > only differ in the variable value passed in.
+- **External modules, directory scans:** `--download-external-modules` downloads registry and Git modules to
+  `.external_modules` (or `--external-modules-download-path`), **including modules nested inside them**.
+  Their resources are then scanned. Validated with the registry module `claranet/redis/azurerm`, which nests
   `claranet/diagnostic-settings/azurerm`. It needs outbound access to the Terraform Registry and GitHub.
+
+  > **Proof:** after the scan, `.external_modules/github.com/claranet/terraform-azurerm-redis/…` and
+  > `…/terraform-azurerm-diagnostic-settings/…` exist on disk, and 28 of the scan's 30 findings point at
+  > resources inside them (e.g. `APPSEC2_AZURE_1 module.redis_external.azurerm_storage_account.main
+  > /.external_modules/github.com/claranet/terraform-azurerm-redis/…/r-redis.tf`).
+- **External modules, plan scans (new finding):** a plan scan needs **no** `--download-external-modules` at
+  all. `terraform init` resolves registry/Git modules itself, so their resources — including resources of
+  modules nested inside them — are already expanded in `tfplan.json` and get scanned like any local resource.
+
+  > **Proof:** `terraform plan` of `labs/t18/external` lists
+  > `module.redis_external.azurerm_redis_cache.main` and
+  > `module.redis_external.module.diagnostics.azurerm_monitor_diagnostic_setting.main[0]` in
+  > `resource_changes`, and the plan scan (without any download flag) returns findings on those addresses.
 
 ### Symptom 2: relationship discovery (partially resolved)
 
@@ -206,9 +262,60 @@ Is the Redis cache recognised as connected to its diagnostic setting?
 | Same module as the cache (root or child module) | ✅ connected | ✅ connected |
 | Parent module, `target_resource_id = module.<child>.id` | ❌ not connected (false positive) | ✅ connected |
 | Sibling module, cache ID passed via module output → variable (the TAC pattern) | ❌ not connected (false positive) | ❌ not connected (false positive) |
+| Nested child module of an external registry module (claranet/redis → claranet/diagnostic-settings) | ❌ not connected (false positive) | ✅ connected |
 
 **Impact:** when the relationship isn't discovered, a correctly monitored cache is reported, and blocks if
 the rule is in a Block CI policy, as having no diagnostic setting.
+
+> **Proof (connection-rule matrix, printed by `t18.py` on every run):**
+>
+> ```text
+> mode                      control       bundle       parent      sibling  unmonitored
+> plan                 connected OK connected OK   flagged XX   flagged XX   flagged OK
+> plan-enriched        connected OK connected OK   flagged XX   flagged XX   flagged OK
+> plan-enriched-deep   connected OK connected OK   flagged XX   flagged XX   flagged OK
+> directory            connected OK connected OK connected OK   flagged XX   flagged OK
+> directory-deep       connected OK connected OK connected OK   flagged XX   flagged OK
+> ```
+>
+> And for the external registry module: the plan scan flags
+> `module.redis_external.azurerm_redis_cache.main` (false positive) while the directory scan with
+> `--download-external-modules` reports it as connected.
+
+### Root cause (from the debug logs)
+
+Running the same scans with scanner debug logging (`LOG_LEVEL=DEBUG`) shows **why**: the two scan families
+build different resource graphs from the same infrastructure.
+
+| Scan | Graph construction logged by the scanner |
+|---|---|
+| plan (any variant) | `[TerraformLocalGraph] created 12 vertices` / `created 20 edges` — no further graph passes |
+| directory (any variant) | `Building graph from parsed module` → `created 44 vertices` / `created 68 edges` → `Building cross variable edges` → `Rendering variables, graph has 44 vertices and 68 edges` |
+| external scenario, plan | `created 4 vertices` / **`created 0 edges`** |
+| external scenario, directory | `created 103 vertices` / `created 147 edges` |
+
+- The **directory graph** includes variables, outputs and module calls as vertices (44 vertices for 11
+  resources) and runs a *cross-variable edge* pass that connects references across one module boundary —
+  which is why the `parent` layout resolves there.
+- The **plan graph** contains only resources and providers (12 vertices for the same code) and never runs
+  that pass. Any `target_resource_id` that travels through a module output or variable produces **no edge**,
+  so `parent`, `sibling` and the external module are all false positives. In the external scenario every
+  reference crosses a module boundary, so its plan graph literally has **zero edges**.
+- Neither family resolves the sibling pattern's **two-hop chain** (module output → parent input → module
+  variable), so `sibling` fails even in directory scans.
+
+### The failure is silent
+
+There is **no explicit signal** when a reference isn't resolved:
+
+- `results.json` contains `parsing_errors: null` in every scan mode — no parsing error is reported.
+- The debug logs contain no "unresolved reference" / "could not resolve" warning for the sibling layout.
+- Both sibling resources **are** scanned: they appear in `tfplan.json` (the scanner's input) and in the
+  scanner's debug asset log (`generate_asset_strong_id: module.platform.module.redis_diagnostics.…`), yet
+  the connection rule still fires on the sibling cache.
+
+The only observable symptom is the wrong verdict itself. Don't expect the CLI to warn when a connection
+rule silently fails to link resources.
 
 ### What `--deep-analysis` does and doesn't do
 
@@ -217,12 +324,15 @@ the rule is in a Block CI policy, as having no diagnostic setting.
 - **Findings:** the plan scan returns an **identical** set of (rule, resource) findings with and without it.
   The same is true for directory scans. It **doesn't** link a diagnostic setting to a Redis cache across module
   boundaries.
+- **Graph:** the debug logs show the same graph with and without it (12 vertices / 20 edges for the plan
+  scan, 44 / 68 for the directory scan) — it adds no vertices and no edges.
 - **Source mapping:** combined with `--repo-root-for-plan-enrichment`, it **removes** the `.tf` source mapping
   (2/28 findings mapped, versus 28/28 without it). See T19.
 
 ### Recommended commands today
 
-**Plan scan** (resolved values; same-module relationships):
+**Plan scan** (resolved values; same-module relationships; external modules come in through the plan itself,
+no download flag needed):
 
 ```bash
 cortexcli code scan \
@@ -242,12 +352,24 @@ cortexcli code scan \
   --repo-id "${REPO_ID}" --branch "${BRANCH}" --source "CORTEX_CLI"
 ```
 
+To capture debug evidence for a support case, prefix the scan with the global log flags and set the
+scanner's log level:
+
+```bash
+LOG_LEVEL=DEBUG cortexcli --log --log-level debug code scan …
+# wrapper log: ~/.cortexcli/cortexcli-log/cortexcli-<id>.log
+# scanner debug (graph construction, assets, rules) is printed to stderr
+```
+
 ### Workarounds until the RFE is delivered
 
 - **Same module:** define each `azurerm_monitor_diagnostic_setting` in the same module as the resource it
   monitors. This is the only layout resolved in every scan mode.
 - **Parent module:** if the diagnostic setting lives in a parent module, use a directory (source) scan for the
   relationship rule.
+- **External registry modules:** for relationship rules, scan as a directory with
+  `--download-external-modules`. In plan scans, relationships spanning the registry module's nested modules
+  are false positives (same limitation as above).
 - **Sibling modules:** relationship rules will produce false positives. Keep such rules in a report-only
   policy, or handle exceptions per resource, until fixed.
 - **Escalate** the RFE using `t18.py` as a self-contained reproducer. It runs a real `terraform plan` with a
@@ -291,6 +413,25 @@ block and line range, including `for_each` instances. `file_path` still reports 
 scan keeps the same findings, but **loses the `.tf` line ranges and code blocks** (2/72 findings mapped,
 versus 72/72 without it). It also adds no cross-resource findings (see T18). Leave it out until the gap is
 fixed.
+
+> **Proof (from the validated lab run):**
+>
+> - `terraform plan` with `prod.tfvars` produced 9 resources (3 × `for_each`); the plan scan flagged exactly
+>   `aws_s3_bucket_public_access_block.this["assets"]` and nothing else — per-instance resolution.
+> - Enriched scan: the finding maps to `main.tf:51-58`
+>   (`resource "aws_s3_bucket_public_access_block" "this" {`). The same scan with `--deep-analysis`:
+>   `/tfplan.json:[0, 0]`, `code_block=False` — the mapping is gone with identical findings.
+> - Static directory scan of the same code: **misses** the public `assets` bucket entirely (false negative)
+>   and **falsely flags** the Owner-tag and versioning rules on `logs` — it can't see `default_tags` or the
+>   prod conditional.
+> - Debug logs: all plan scans build the same resource graph (`10 vertices, 12 edges`) with or without
+>   `--deep-analysis`; the static scan builds a different one (`9 vertices, 9 edges`) from the raw `.tf`.
+
+> ⚠️ **`--deep-analysis true` (the doc's syntax) can silently disable the gate.** In the lab, the stray
+> `true` ended flag parsing, `--repo-id`/`--output-file-path` were discarded, the scan ran with
+> `AppSec rules → 0`, wrote no results file and **exited 0**. An earlier run of the identical command
+> instead failed loudly (exit 2, ``Input `repo-id` is missing``), so the failure mode is not even stable.
+> Both are recorded by the lab's `plan-deep-scan-space-true` job.
 
 ### CI/CD pipeline implementation (validated)
 
@@ -444,6 +585,17 @@ cortexcli code scan --directory . --repo-id "${REPO_ID}" --branch "${BRANCH}" --
 | Option B Pass 2 (`--blocked-only`) | 1 | Only `canada_hf` findings |
 | Option C `rule.label=canada_sf` / `rule.label=canada_hf` | 0 / 1 | Only the selected label set |
 | After fixing the `canada_hf` violations: Pass 1 / Pass 2 | 0 / 0 | `canada_sf` still reported; nothing blocking |
+
+> **Proof (from the debug logs of the validated run):**
+>
+> - `--soft-fail` is implemented in the Go wrapper as **exit-code suppression after** the scan and policy
+>   evaluation finished: `applyExitCodeSuppression: shouldSoftFail=true … exitCode=1` →
+>   `suppressing error due to soft-fail`. Findings, `is_blocked` flags and platform uploads are identical
+>   to a blocking run — only the process exit code changes, so the advisory pass loses no information.
+> - `--rule-metadata-filter rule.label=canada_sf` enters the scan start as `'rule_labels': ['canada_sf']`
+>   (same mechanism as T15), and the pass returned exactly the two `canada_sf` rules.
+> - Directory scans without `--framework` run two scanners, `scanner_names: ['SECRETS', 'IAC']`, so these
+>   passes also cover secrets by default.
 
 Reference Documentation:
 

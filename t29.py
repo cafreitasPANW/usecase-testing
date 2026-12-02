@@ -1,33 +1,53 @@
 #!/usr/bin/env python3
 """[T29] Soft-fail vs. hard-fail by label.
 
-Requirement: run separate pipeline passes using label sets (canada_sf vs canada_hf) so that
-soft-fail findings are only reported and hard-fail findings block.
+WHAT THIS LAB PROVES
+    Separate pipeline passes using label sets (canada_sf vs canada_hf) work: soft-fail findings
+    are only reported while hard-fail findings block, and remediating the hard-fail violations
+    turns the blocking pass green while the advisory pass keeps reporting.
+    Key syntax discovery: `--soft-fail` is a GLOBAL flag (`cortexcli --soft-fail code scan ...`);
+    placed after `code scan` (as the doc writes it) the command is rejected.
 
-Lab setup (Cortex public API):
-  * 2 custom IaC rules labelled `canada_sf` + 2 custom IaC rules labelled `canada_hf`
-  * AppSec policy "canada_sf"  -> CI trigger: reportCicd only          (soft-fail)
-  * AppSec policy "canada_hf"  -> CI trigger: blockCicd + reportCicd   (hard-fail)
-  Both policies are scoped to the lab repo id so no other repository is affected.
+THE TERRAFORM SCENARIO (labs/t29/)
+    src/             violating code: untagged S3 bucket, unencrypted RDS instance + EBS volume
+    src-remediated/  the same code with the canada_hf (encryption) violations fixed
 
-Mock pipeline (labs/t29/src = violating code, labs/t29/src-remediated = canada_hf fixed):
-  option-a              single pass -> blocks (exit 1), soft findings reported alongside
-  pass1-soft-fail-doc   `code scan ... --soft-fail` exactly as written in the use-case doc (informational)
-  pass1-soft-fail       `cortexcli --soft-fail code scan ...` (global flag) -> exit 0, everything reported
-  pass2-hard-fail       `--blocked-only` -> exit 1, only canada_hf findings
-  label-pass-sf / -hf   `--rule-metadata-filter rule.label=...` -> label-isolated passes
-  remediated-*          canada_hf fixed -> hard-fail pass exits 0 while canada_sf is still reported
+THE RULE / POLICY MODEL
+    2 custom rules labelled canada_sf (S3 tags)          -> policy: reportCicd only   (soft-fail)
+    2 custom rules labelled canada_hf (RDS/EBS encrypted) -> policy: blockCicd+report (hard-fail)
+
+THE SCAN MATRIX
+    option-a              single pass -> blocks (exit 1), soft findings reported alongside
+    pass1-soft-fail-doc   `code scan ... --soft-fail` exactly as the doc writes it (informational)
+    pass1-soft-fail       `cortexcli --soft-fail code scan ...` -> exit 0, everything reported
+    pass2-hard-fail       `--blocked-only` -> exit 1, only canada_hf findings
+    label-pass-sf / -hf   `--rule-metadata-filter rule.label=...` -> label-isolated passes
+    remediated-*          canada_hf fixed -> hard-fail pass exits 0, canada_sf still reported
+
+DEBUG EVIDENCE
+    Every scan (except the verbatim doc-syntax job) runs with `cortexcli --log --log-level debug`
+    and LOG_LEVEL=DEBUG; each job saves job.log and wrapper-debug.log to its artifacts.
 """
-from cortex_lab import Lab, LABS, fmt_findings, parse_cli_checks, require_tools
+from cortex_lab import DEBUG_ENV, Lab, LABS, fmt_findings, parse_cli_checks, require_tools, scan_script
 
 REPO_ID = "cortex-lab/t29-sf-hf-labels"
 BRANCH = "main"
 SF, HF = "canada_sf", "canada_hf"
 
-SCAN = 'cortexcli code scan --directory . --repo-id "$REPO_ID" --branch "$BRANCH" --source CORTEX_CLI'
+
+# ==============================================================================================
+# 1. Scan commands
+# ==============================================================================================
+CLI = "cortexcli --log --log-level debug"
+SCAN = f'{CLI} code scan --directory . --repo-id "$REPO_ID" --branch "$BRANCH" --source CORTEX_CLI'
+SOFT_FAIL_SCAN = (f'{CLI} --soft-fail code scan --directory . --repo-id "$REPO_ID" --branch "$BRANCH" '
+                  f'--source CORTEX_CLI')
 JSON_OUT = '--output json --output-file-path "$ARTIFACTS/results.json"'
 
 
+# ==============================================================================================
+# 2. AppSec rules + policies
+# ==============================================================================================
 def setup(lab: Lab):
     print("\nProvisioning AppSec rules and policies")
     lab.create_rule("sf_costcenter", "S3 bucket must have a CostCenter tag", """definition:
@@ -65,25 +85,32 @@ def setup(lab: Lab):
     lab.create_policy("hf", f"{HF} hard-fail (block CI)", block=True, report=True, label=HF)
 
 
+# ==============================================================================================
+# 3. The pipeline
+# ==============================================================================================
 def run_pipeline(lab: Lab):
     pl = lab.pipeline(LABS / "t29" / "src", {"REPO_ID": REPO_ID, "BRANCH": BRANCH})
-    pl.job("option-a-single-pass", f"{SCAN} {JSON_OUT}", stage="option-a", allow_failure=True)
+
+    def scan_job(name, cmd, *, stage, allow_failure=True, pre=""):
+        return pl.job(name, scan_script(cmd, pre=pre), stage=stage, allow_failure=allow_failure, env=DEBUG_ENV)
+
+    scan_job("option-a-single-pass", f"{SCAN} {JSON_OUT}", stage="option-a")
+    # Doc fidelity: `--soft-fail` placed after the sub-command, exactly as the use-case doc writes it.
     pl.job("pass1-soft-fail-doc", f"{SCAN} --soft-fail --output cli", stage="option-b", allow_failure=True)
-    pl.job("pass1-soft-fail", f"cortexcli --soft-fail code scan --directory . --repo-id \"$REPO_ID\" "
-                              f"--branch \"$BRANCH\" --source CORTEX_CLI {JSON_OUT}", stage="option-b")
-    pl.job("pass2-hard-fail", f"{SCAN} --blocked-only {JSON_OUT}", stage="option-b", allow_failure=True)
-    pl.job("label-pass-sf", f"{SCAN} --rule-metadata-filter rule.label={SF} {JSON_OUT}", stage="label-passes",
-           allow_failure=True)
-    pl.job("label-pass-hf", f"{SCAN} --rule-metadata-filter rule.label={HF} {JSON_OUT}", stage="label-passes",
-           allow_failure=True)
-    pl.job("remediated-pass1-soft-fail", f"cd ../src-remediated && cortexcli --soft-fail code scan --directory . "
-                                         f"--repo-id \"$REPO_ID\" --branch \"$BRANCH\" --source CORTEX_CLI {JSON_OUT}",
-           stage="remediated")
-    pl.job("remediated-pass2-hard-fail", f"cd ../src-remediated && {SCAN} --blocked-only {JSON_OUT}",
-           stage="remediated", allow_failure=True)
+    scan_job("pass1-soft-fail", f"{SOFT_FAIL_SCAN} {JSON_OUT}", stage="option-b", allow_failure=False)
+    scan_job("pass2-hard-fail", f"{SCAN} --blocked-only {JSON_OUT}", stage="option-b")
+    scan_job("label-pass-sf", f"{SCAN} --rule-metadata-filter rule.label={SF} {JSON_OUT}", stage="label-passes")
+    scan_job("label-pass-hf", f"{SCAN} --rule-metadata-filter rule.label={HF} {JSON_OUT}", stage="label-passes")
+    scan_job("remediated-pass1-soft-fail", f"{SOFT_FAIL_SCAN} {JSON_OUT}", stage="remediated",
+             allow_failure=False, pre="cd ../src-remediated\n")
+    scan_job("remediated-pass2-hard-fail", f"{SCAN} --blocked-only {JSON_OUT}", stage="remediated",
+             pre="cd ../src-remediated\n")
     return pl
 
 
+# ==============================================================================================
+# 4. The checks
+# ==============================================================================================
 def verify(lab: Lab, pl):
     ids = {k: r["id"] for k, r in lab.rules.items()}
     names = {r["id"]: f'[{",".join(r["labels"])}] {r["name"]}' for r in lab.rules.values()}

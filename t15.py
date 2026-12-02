@@ -1,32 +1,44 @@
 #!/usr/bin/env python3
 """[T15] CLI flag parity (production gate).
 
-Requirement: verify the cortexcli equivalents of the Checkov production-gate flags
-  --policy-metadata-filter policy.label   -> label-based rule selection
-  --skip-check CKV*                        -> --skip-rule <built-in families>
-  EVAL_TF_PLAN_AFTER_UNKNOWN=true          -> --eval-tf-plan-after-unknown
-so that only custom rules run (and block) when built-in rules are skipped.
+WHAT THIS LAB PROVES
+    The cortexcli equivalents of the Checkov production-gate flags work, with different syntax:
+      --policy-metadata-filter policy.label  ->  --rule-metadata-filter rule.label=<label>
+      --skip-check CKV*                      ->  --skip-rule <built-in families> (APPSEC_AWS_*, ...)
+      EVAL_TF_PLAN_AFTER_UNKNOWN=true        ->  --eval-tf-plan-after-unknown
+    End state: a production gate where only the labelled custom rules run (and block) while
+    built-in rules are skipped and "known after apply" values don't produce false positives.
 
-Lab setup (Cortex public API), mirroring the use-case diagram:
-  * 2 custom IaC rules labelled `t15_prod_gate`
-      R1 aws_s3_bucket must have tags.DataClassification          (violated by aws_s3_bucket.scratch)
-      R2 aws_kms_key must have rotation_period_in_days (computed by AWS -> "known after apply" in the plan)
-  * AppSec policy A "built-in advisory": all IaC findings      -> CI: reportCicd only (non-blocking)
-  * AppSec policy B "custom gate":       label t15_prod_gate   -> CI: blockCicd + reportCicd
-  Both scoped to the lab repo id.
+THE TERRAFORM SCENARIO (labs/t15/tf)
+    AWS KMS key + S3 buckets. Two custom rules (label t15_prod_gate) are provisioned:
+      R1  aws_s3_bucket must have tags.DataClassification   - violated by aws_s3_bucket.scratch
+      R2  aws_kms_key must have rotation_period_in_days     - computed by AWS, so the plan says
+                                                              "known after apply": a false positive
+                                                              unless after-unknown evaluation is on
 
-Mock pipeline (workspace labs/t15/tf): terraform plan -> tfplan.json -> cortexcli passes.
+THE SCAN MATRIX
+    baseline (all rules) -> each Checkov flag's literal translation -> each cortexcli equivalent
+    -> the final production-gate command combining all of them.
+
+DEBUG EVIDENCE
+    Every scan runs with `cortexcli --log --log-level debug` and LOG_LEVEL=DEBUG; each job saves
+    job.log (scanner debug) and wrapper-debug.log (Go wrapper) to its artifacts directory.
 """
 import re
 
-from cortex_lab import Lab, LABS, explain_cli_error, fmt_findings, require_tools
+from cortex_lab import (DEBUG_ENV, Lab, LABS, explain_cli_error, fmt_findings, require_tools,
+                        scan_script)
 
 REPO_ID = "cortex-lab/t15-flag-parity"
 LABEL = "t15_prod_gate"
 
-# NOTE: the use-case doc says `--framework terraform_plan`; cortexcli v0.111 only accepts `terraformplan`
-# (case-insensitive). The `doc-framework-value` job records that discrepancy.
-SCAN = ('cortexcli code scan --file tfplan.json --framework terraformplan '
+
+# ==============================================================================================
+# 1. Scan commands
+# ==============================================================================================
+# NOTE: the use-case doc says `--framework terraform_plan`; cortexcli v0.111 only accepts
+# `terraformplan` (case-insensitive). The `doc-framework-value` job records that discrepancy.
+SCAN = ('cortexcli --log --log-level debug code scan --file tfplan.json --framework terraformplan '
         '--repo-root-for-plan-enrichment "$(pwd)" --repo-id "$REPO_ID" --branch "$BRANCH" --source CORTEX_CLI '
         '--output json --output-file-path "$ARTIFACTS/results.json"')
 
@@ -37,6 +49,9 @@ cp tfplan.json "$ARTIFACTS/"
 """
 
 
+# ==============================================================================================
+# 2. AppSec rules + policies
+# ==============================================================================================
 def setup(lab: Lab):
     print("\nProvisioning AppSec rules and policies")
     lab.create_rule("r1_tag", "S3 bucket must have a DataClassification tag", """definition:
@@ -57,12 +72,19 @@ def setup(lab: Lab):
     lab.create_policy("custom", f"custom rules gate label={LABEL} (block CI)", block=True, report=True, label=LABEL)
 
 
+# ==============================================================================================
+# 3. Interpreting scan results
+# ==============================================================================================
 def builtin_skip_pattern(findings) -> str:
-    """Derive `--skip-rule` wildcards for every built-in rule family seen (e.g. APPSEC_AWS_*, APPSEC2_AWS_*)."""
+    """Derive `--skip-rule` wildcards for every built-in rule family seen (e.g. APPSEC_AWS_*,
+    APPSEC2_AWS_*). A plain 'APPSEC*' wildcard would also skip APPSEC_CUSTOM_* rules."""
     families = sorted({re.sub(r"_[^_]+$", "_*", f.check_id) for f in findings if not f.is_custom})
     return ",".join(families)
 
 
+# ==============================================================================================
+# 4. The lab
+# ==============================================================================================
 def main():
     require_tools("cortexcli", "terraform")
     lab = Lab("t15", "CLI Flag Parity (Production Gate)",
@@ -74,6 +96,7 @@ def main():
         names = {r["id"]: r["name"] for r in lab.rules.values()}
         custom_ids = set(ids.values())
 
+        # ---------------------------------------------------------------- pipeline
         pl = lab.pipeline(LABS / "t15" / "tf", {
             "REPO_ID": REPO_ID, "BRANCH": "main",
             "AWS_ACCESS_KEY_ID": "mock-access-key", "AWS_SECRET_ACCESS_KEY": "mock-secret-key",
@@ -83,36 +106,37 @@ def main():
             lab.check("terraform plan produced tfplan.json", False, tf.output[-2000:])
             raise SystemExit(lab.report())
 
-        doc_fw = pl.job("doc-framework-value", SCAN.replace("--framework terraformplan", "--framework terraform_plan"),
-                        stage="scan", allow_failure=True)
-        base = pl.job("baseline-all-rules", SCAN, stage="scan", allow_failure=True)
-        doc_filter = pl.job("checkov-style-policy-metadata-filter",
-                            f"{SCAN} --policy-metadata-filter policy.label={LABEL}", stage="scan", allow_failure=True)
-        label = pl.job("rule-metadata-filter-label", f"{SCAN} --rule-metadata-filter rule.label={LABEL}",
-                       stage="scan", allow_failure=True)
-        skip_all = pl.job("skip-rule-APPSEC-wildcard", f"{SCAN} --skip-rule 'APPSEC*'", stage="scan",
-                          allow_failure=True)
+        def scan_job(name, cmd, *, stage="scan", extra_env=None):
+            return pl.job(name, scan_script(cmd), stage=stage, allow_failure=True,
+                          env={**DEBUG_ENV, **(extra_env or {})})
+
+        doc_fw = scan_job("doc-framework-value",
+                          SCAN.replace("--framework terraformplan", "--framework terraform_plan"))
+        base = scan_job("baseline-all-rules", SCAN)
+        doc_filter = scan_job("checkov-style-policy-metadata-filter",
+                              f"{SCAN} --policy-metadata-filter policy.label={LABEL}")
+        label = scan_job("rule-metadata-filter-label", f"{SCAN} --rule-metadata-filter rule.label={LABEL}")
+        skip_all = scan_job("skip-rule-APPSEC-wildcard", f"{SCAN} --skip-rule 'APPSEC*'")
 
         base_f = base.findings() or []
         skip_pattern = builtin_skip_pattern(base_f) or "APPSEC_AWS_*,APPSEC2_AWS_*"
-        skip_builtin = pl.job("skip-rule-builtin-families", f'{SCAN} --skip-rule "$BUILTIN_RULES"', stage="scan",
-                              allow_failure=True, env={"BUILTIN_RULES": skip_pattern})
+        builtin_env = {"BUILTIN_RULES": skip_pattern}
+        skip_builtin = scan_job("skip-rule-builtin-families", f'{SCAN} --skip-rule "$BUILTIN_RULES"',
+                                extra_env=builtin_env)
 
         custom_only = f'{SCAN} --skip-rule "$BUILTIN_RULES"'
-        au_off = pl.job("after-unknown-off", custom_only, stage="after-unknown", allow_failure=True,
-                        env={"BUILTIN_RULES": skip_pattern})
-        au_flag = pl.job("after-unknown-flag", f"{custom_only} --eval-tf-plan-after-unknown", stage="after-unknown",
-                         allow_failure=True, env={"BUILTIN_RULES": skip_pattern})
-        au_cortex_env = pl.job("after-unknown-cortex-env", custom_only, stage="after-unknown", allow_failure=True,
-                               env={"BUILTIN_RULES": skip_pattern, "CORTEX_CODE_EVAL_TF_PLAN_AFTER_UNKNOWN": "true"})
-        au_checkov_env = pl.job("after-unknown-checkov-env", custom_only, stage="after-unknown", allow_failure=True,
-                                env={"BUILTIN_RULES": skip_pattern, "EVAL_TF_PLAN_AFTER_UNKNOWN": "true"})
-        gate = pl.job("production-gate",
-                      f'{SCAN} --skip-rule "$BUILTIN_RULES" --rule-metadata-filter rule.label={LABEL} '
-                      f'--eval-tf-plan-after-unknown', stage="gate", allow_failure=True,
-                      env={"BUILTIN_RULES": skip_pattern})
+        au_off = scan_job("after-unknown-off", custom_only, stage="after-unknown", extra_env=builtin_env)
+        au_flag = scan_job("after-unknown-flag", f"{custom_only} --eval-tf-plan-after-unknown",
+                           stage="after-unknown", extra_env=builtin_env)
+        au_cortex_env = scan_job("after-unknown-cortex-env", custom_only, stage="after-unknown",
+                                 extra_env={**builtin_env, "CORTEX_CODE_EVAL_TF_PLAN_AFTER_UNKNOWN": "true"})
+        au_checkov_env = scan_job("after-unknown-checkov-env", custom_only, stage="after-unknown",
+                                  extra_env={**builtin_env, "EVAL_TF_PLAN_AFTER_UNKNOWN": "true"})
+        gate = scan_job("production-gate",
+                        f'{SCAN} --skip-rule "$BUILTIN_RULES" --rule-metadata-filter rule.label={LABEL} '
+                        f'--eval-tf-plan-after-unknown', stage="gate", extra_env=builtin_env)
 
-        # ---------------------------------------------------------------- assertions
+        # ---------------------------------------------------------------- checks: baseline
         lab.check("Doc value `--framework terraform_plan`", True,
                   f"exit={doc_fw.exit_code}; {explain_cli_error(doc_fw.output)}",
                   informational=True)
@@ -140,6 +164,7 @@ def main():
                   "\n".join(sorted({f"{f.resource} -> main.tf:{f.line_range[0]}-{f.line_range[-1]} "
                                     f"({tf_src[f.line_range[0] - 1].strip()})" for f in custom if f.line_range})))
 
+        # --------------------------------------- checks: label filter (--policy-metadata-filter)
         rejected = "flag provided but not defined" in doc_filter.output
         lab.check("Checkov flag `--policy-metadata-filter policy.label=...`", True,
                   f"exit={doc_filter.exit_code}; " + ("not a cortexcli flag (v0.111) -> use "
@@ -160,6 +185,7 @@ def main():
                   "`--skip-rule <built-in families>` to run custom rules only (see production-gate job)",
                   informational=True)
 
+        # ------------------------------------------------- checks: skip rules (--skip-check CKV*)
         sa = skip_all.findings()
         lab.check("`--skip-rule 'APPSEC*'` (literal translation of --skip-check CKV*)", True,
                   f"exit={skip_all.exit_code}; remaining findings={len(sa or [])} "
@@ -176,6 +202,7 @@ def main():
                   f"{sum(f.is_custom and f.check_id not in custom_ids for f in sb or [])}\n"
                   + fmt_findings([f for f in sb or [] if f.check_id in custom_ids], names))
 
+        # ----------------------------------- checks: after-unknown (EVAL_TF_PLAN_AFTER_UNKNOWN)
         def r2_failed(job):
             return any(f.check_id == ids["r2_rotation"] for f in (job.findings() or []))
 
@@ -194,6 +221,7 @@ def main():
                   else "NOT honoured -> use --eval-tf-plan-after-unknown / CORTEX_CODE_EVAL_TF_PLAN_AFTER_UNKNOWN",
                   informational=True)
 
+        # ---------------------------------------------------------------- checks: the full gate
         gf = gate.findings()
         lab.check("Production gate (skip built-ins + label filter + after-unknown): only the true custom "
                   "violation (R1 on aws_s3_bucket.scratch) blocks, exit 1",

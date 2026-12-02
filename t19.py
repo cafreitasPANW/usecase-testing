@@ -1,36 +1,53 @@
 #!/usr/bin/env python3
 """[T19] Terraform plan deep scan.
 
-Requirement: scan tfplan.json together with the Terraform source so findings reflect resolved plan values
-(variables from -var-file, for_each expansions, conditionals, provider default_tags) and map back to .tf lines.
+WHAT THIS LAB PROVES
+    Scanning tfplan.json (instead of raw .tf files) makes findings reflect *resolved* plan values -
+    variables from -var-file, for_each expansions, conditionals, provider default_tags - and
+    `--repo-root-for-plan-enrichment` maps those findings back to .tf lines. It also measures what
+    `--deep-analysis` adds (nothing) and breaks (the .tf source mapping).
 
-Lab setup (Cortex public API):
-  * 3 custom IaC rules labelled `t19_plan` whose outcome depends on values only known in the plan:
-      C1 aws_s3_bucket tags_all.Owner exists                 (provider default_tags)
-      C2 aws_s3_bucket_versioning status == Enabled          (prod conditional via prod.tfvars)
-      C3 aws_s3_bucket_public_access_block block_public_acls (for_each from prod.tfvars; "assets" is public)
-  * AppSec policy "built-in advisory" (report) + "custom gate" label t19_plan (block), scoped to the lab repo.
+THE TERRAFORM SCENARIO (labs/t19/tf)
+    AWS S3 buckets built from prod.tfvars (not auto-loaded: values exist only in the plan).
+    Three custom rules (label t19_plan) whose outcome depends on plan-time values:
+      C1  aws_s3_bucket tags_all.Owner exists                 (provider default_tags)
+      C2  aws_s3_bucket_versioning status == Enabled          (prod conditional via prod.tfvars)
+      C3  aws_s3_bucket_public_access_block block_public_acls (for_each; the "assets" instance is public)
 
-Mock pipeline (workspace labs/t19/tf), following the use-case CI/CD implementation:
-  terraform init / plan -var-file=prod.tfvars / show -json
-  doc-command            the exact command from the use-case doc (informational)
-  plan-deep-scan         corrected command: --framework terraformplan, --deep-analysis, plan enrichment
-  plan-enriched-scan     same without --deep-analysis (source mapping comparison)
-  plan-scan-no-enrichment / static-source-scan   baselines that show what the deep scan adds
+THE SCAN MATRIX
+    doc-command              the exact command from the use-case doc (informational; it fails)
+    plan-deep-scan           corrected doc command: terraformplan + --deep-analysis + enrichment
+    plan-enriched-scan       the same without --deep-analysis (source-mapping comparison)
+    plan-deep-scan-space-true  `--deep-analysis true` (the doc's broken boolean syntax)
+    plan-scan-no-enrichment  baseline: findings point at tfplan.json
+    static-source-scan       baseline: raw .tf scan gives a different (wrong) answer
+
+DEBUG EVIDENCE
+    Every scan (except the verbatim doc command) runs with `cortexcli --log --log-level debug` and
+    LOG_LEVEL=DEBUG; each job saves job.log (scanner debug) and wrapper-debug.log to its artifacts.
 """
-from cortex_lab import Lab, LABS, explain_cli_error, fmt_findings, require_tools
+import json
+
+from cortex_lab import (DEBUG_ENV, Lab, LABS, explain_cli_error, fmt_findings, graph_stats,
+                        require_tools, scan_script)
 
 OWNER, NAME = "cortex-lab", "t19-plan-deep-scan"
 REPO_ID = f"{OWNER}/{NAME}"
 LABEL = "t19_plan"
 
+
+# ==============================================================================================
+# 1. Scan commands
+# ==============================================================================================
 TERRAFORM = """terraform init -input=false -no-color
 terraform plan -input=false -no-color -var-file=prod.tfvars -out=tfplan.binary
 terraform show -json tfplan.binary > tfplan.json
 cp tfplan.json "$ARTIFACTS/"
 """
 
-# Verbatim from the use-case document (step 3).
+# Verbatim from the use-case document (step 3). Kept untouched - including the rejected
+# `terraform_plan` framework name and the broken `--deep-analysis true` syntax - so the lab
+# records how it fails; informational only.
 DOC_COMMAND = """cortexcli \\
   --api-base-url "${CORTEX_API_URL}" \\
   --api-key "${CORTEX_API_KEY}" \\
@@ -45,8 +62,10 @@ DOC_COMMAND = """cortexcli \\
   --source "CORTEX_CLI"
 """
 
-# Same command with the two corrections cortexcli v0.111 needs: `terraformplan` and boolean flag syntax.
+# Same command with the two corrections cortexcli v0.111 needs (`terraformplan`, boolean flag
+# syntax), plus debug logging and JSON output for the assertions.
 DEEP_SCAN = """cortexcli \\
+  --log --log-level debug \\
   --api-base-url "${CORTEX_API_URL}" \\
   --api-key "${CORTEX_API_KEY}" \\
   --api-key-id "${CORTEX_API_KEY_ID}" \\
@@ -64,15 +83,18 @@ DEEP_SCAN = """cortexcli \\
 DEEP_SCAN_SPACE_TRUE = DEEP_SCAN.replace("--deep-analysis \\", "--deep-analysis true \\")
 ENRICHED_SCAN = DEEP_SCAN.replace("  --deep-analysis \\\n", "")
 
-PLAN_ONLY = ('cortexcli code scan --file tfplan.json --framework terraformplan '
+PLAN_ONLY = ('cortexcli --log --log-level debug code scan --file tfplan.json --framework terraformplan '
              '--repo-id "${CI_REPO_OWNER}/${CI_REPO_NAME}" --branch "${CI_COMMIT_BRANCH}" --source CORTEX_CLI '
              '--output json --output-file-path "$ARTIFACTS/results.json"')
 
-STATIC = ('cortexcli code scan --directory . --framework terraform '
+STATIC = ('cortexcli --log --log-level debug code scan --directory . --framework terraform '
           '--repo-id "${CI_REPO_OWNER}/${CI_REPO_NAME}" --branch "${CI_COMMIT_BRANCH}" --source CORTEX_CLI '
           '--output json --output-file-path "$ARTIFACTS/results.json"')
 
 
+# ==============================================================================================
+# 2. AppSec rules + policies
+# ==============================================================================================
 def setup(lab: Lab):
     print("\nProvisioning AppSec rules and policies")
     lab.create_rule("c1_owner", "S3 bucket must carry an Owner tag (incl. provider default_tags)", """definition:
@@ -102,6 +124,9 @@ def setup(lab: Lab):
     lab.create_policy("custom", f"custom rules gate label={LABEL} (block CI)", block=True, report=True, label=LABEL)
 
 
+# ==============================================================================================
+# 3. The lab
+# ==============================================================================================
 def main():
     require_tools("cortexcli", "terraform")
     lab = Lab("t19", "Terraform Plan Deep Scan",
@@ -113,6 +138,7 @@ def main():
         names = {r["id"]: r["name"] for r in lab.rules.values()}
         custom_ids = set(ids.values())
 
+        # ---------------------------------------------------------------- pipeline
         pl = lab.pipeline(LABS / "t19" / "tf", {
             "CI_REPO_OWNER": OWNER, "CI_REPO_NAME": NAME, "CI_COMMIT_BRANCH": "main",
             "AWS_ACCESS_KEY_ID": "mock-access-key", "AWS_SECRET_ACCESS_KEY": "mock-secret-key",
@@ -123,14 +149,17 @@ def main():
             raise SystemExit(lab.report())
 
         doc = pl.job("doc-command", DOC_COMMAND, stage="scan", allow_failure=True)
-        deep = pl.job("plan-deep-scan", DEEP_SCAN, stage="scan", allow_failure=True)
-        enriched = pl.job("plan-enriched-scan", ENRICHED_SCAN, stage="scan", allow_failure=True)
-        deep_true = pl.job("plan-deep-scan-space-true", DEEP_SCAN_SPACE_TRUE, stage="scan", allow_failure=True)
-        plan_only = pl.job("plan-scan-no-enrichment", PLAN_ONLY, stage="compare", allow_failure=True)
-        static = pl.job("static-source-scan", STATIC, stage="compare", allow_failure=True)
 
-        # ---------------------------------------------------------------- assertions
-        import json
+        def scan_job(name, cmd, *, stage="scan"):
+            return pl.job(name, scan_script(cmd), stage=stage, allow_failure=True, env=DEBUG_ENV)
+
+        deep = scan_job("plan-deep-scan", DEEP_SCAN)
+        enriched = scan_job("plan-enriched-scan", ENRICHED_SCAN)
+        deep_true = scan_job("plan-deep-scan-space-true", DEEP_SCAN_SPACE_TRUE)
+        plan_only = scan_job("plan-scan-no-enrichment", PLAN_ONLY, stage="compare")
+        static = scan_job("static-source-scan", STATIC, stage="compare")
+
+        # ---------------------------------------------------------------- checks: plan resolution
         plan = json.loads((LABS / "t19" / "tf" / "tfplan.json").read_text())
         planned = [r["address"] for r in plan["resource_changes"]]
         lab.check("terraform plan resolved prod.tfvars: 3 for_each instances per resource type (9 resources)",
@@ -153,6 +182,7 @@ def main():
         lab.check("Provider defaults resolved: C1 (Owner via default_tags -> tags_all) passes for every bucket",
                   not any(f.check_id == ids["c1_owner"] for f in mine))
 
+        # ---------------------------------------------------------------- checks: source mapping
         tf_src = (LABS / "t19" / "tf" / "main.tf").read_text().splitlines()
 
         def mapping(job):
@@ -177,8 +207,16 @@ def main():
 
         dt = deep_true.findings()
         same = dt is not None and {(f.check_id, f.resource) for f in dt} == {(f.check_id, f.resource) for f in df or []}
+        # `true` ends flag parsing: --repo-id/--branch/--output(-file-path) after it are discarded.
+        # Depending on backend validation this either fails loudly (exit 2, "Input repo-id is
+        # missing") or - worse - scans with 0 AppSec rules and exits 0: a silent gate bypass.
+        silent_bypass = dt is None and deep_true.exit_code == 0
         lab.check("`--deep-analysis true` (space-separated, as in the doc)", True,
-                  f"exit={deep_true.exit_code}; " + ("same results as `--deep-analysis`" if same else explain(deep_true)),
+                  f"exit={deep_true.exit_code}; "
+                  + ("same results as `--deep-analysis`" if same else
+                     "SILENT GATE BYPASS: `true` ends flag parsing, every later flag (--repo-id, --output…) "
+                     "is ignored; the scan ran with 0 AppSec rules, wrote no results.json and exited 0"
+                     if silent_bypass else explain(deep_true)),
                   informational=True)
 
         po = plan_only.findings() or []
@@ -188,6 +226,7 @@ def main():
                                     f"{f.code_block.strip()[:40]!r}" for f in po_mine})) or "(no custom findings)",
                   informational=True)
 
+        # ---------------------------------------------------------------- checks: static baseline
         st = [f for f in static.findings() or [] if f.check_id in custom_ids]
         static_misses_assets = not any("assets" in f.resource for f in st)
         static_fp = sorted({f"{names[f.check_id]} on {f.resource}" for f in st
@@ -197,6 +236,12 @@ def main():
                   f"misses the public `assets` bucket (false negative): {static_misses_assets}\n"
                   f"false positives on values only known in the plan: {static_fp or 'none'}\n"
                   f"static custom findings:\n{fmt_findings(st, names)}")
+
+        lab.check("Scanner resource graph per scan (from the debug logs)", True,
+                  "\n".join(f"{name:<24} {graph_stats(job.output)}"
+                            for name, job in (("plan-deep-scan", deep), ("plan-enriched-scan", enriched),
+                                              ("plan-scan-no-enrichment", plan_only), ("static-source-scan", static))),
+                  informational=True)
     raise SystemExit(lab.report())
 
 

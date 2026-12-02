@@ -114,7 +114,7 @@ class CortexAPI:
         return self._ok("POST", "/public_api/appsec/v1/rules", body)
 
     def delete_rule(self, rule_id: str):
-        return self._ok("DELETE", f"/public_api/appsec/v1/rules/{rule_id}", expect=(200, 204, 404))
+        return self._delete_if_exists(f"/public_api/appsec/v1/rules/{rule_id}")
 
     # Policies ------------------------------------------------------------------------------
     def list_custom_policies(self) -> list[dict]:
@@ -131,7 +131,15 @@ class CortexAPI:
         raise RuntimeError(f"Policy {body['name']!r} was created but could not be found")
 
     def delete_policy(self, policy_id: str):
-        return self._ok("DELETE", f"/public_api/appsec/v1/policies/{policy_id}", expect=(200, 204, 404))
+        return self._delete_if_exists(f"/public_api/appsec/v1/policies/{policy_id}")
+
+    def _delete_if_exists(self, path: str):
+        """DELETE that tolerates already-gone objects. The API reports those as 404 or as
+        422 BadParamsError with a '... not found' message (seen for policies)."""
+        status, payload = self.request("DELETE", path)
+        if status in (200, 204, 404) or (status == 422 and "not found" in str(payload).lower()):
+            return payload
+        raise RuntimeError(f"DELETE {path} -> HTTP {status}: {payload}")
 
 
 def iac_rule_body(name: str, definition: str, labels: list[str], severity="HIGH", category="STORAGE",
@@ -458,3 +466,32 @@ def require_tools(*tools: str):
     missing = [t for t in tools if not shutil.which(t)]
     if missing:
         sys.exit(f"Missing required tools on PATH: {missing}")
+
+
+# --------------------------------------------------------------------------------------------
+# Debug logging (all labs)
+# --------------------------------------------------------------------------------------------
+# LOG_LEVEL=DEBUG makes the embedded (checkov-based) scanner print its debug log - graph
+# construction, scanned assets, rule evaluation - to stderr, i.e. into the job.log. The
+# `cortexcli --log --log-level debug` global flags (part of each lab's scan command) additionally
+# write the Go wrapper's own debug log to ~/.cortexcli/cortexcli-log/.
+DEBUG_ENV = {"LOG_LEVEL": "DEBUG"}
+
+
+def scan_script(scan_cmd: str, pre: str = "", post: str = "") -> str:
+    """Wrap one scan command: run it, save the Go wrapper's --log file into the job's artifacts
+    as wrapper-debug.log, and preserve the scan's exit code as the job's exit code."""
+    return f"""{pre}{scan_cmd}
+rc=$?
+cp "$(ls -t "$HOME"/.cortexcli/cortexcli-log/cortexcli-*.log 2>/dev/null | head -1)" "$ARTIFACTS/wrapper-debug.log" 2>/dev/null
+{post}exit $rc
+"""
+
+
+GRAPH_LOG = re.compile(r"\[TerraformLocalGraph\] created (\d+) (vertices|edges)")
+
+
+def graph_stats(job_output: str) -> str:
+    """Extract '[TerraformLocalGraph] created N vertices/edges' pairs from the scanner debug log."""
+    pairs = [f"{n} {kind}" for n, kind in GRAPH_LOG.findall(job_output)]
+    return ", ".join(pairs) if pairs else "(no graph log lines found)"
