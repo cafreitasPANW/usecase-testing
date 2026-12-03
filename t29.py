@@ -5,8 +5,7 @@ WHAT THIS LAB PROVES
     Separate pipeline passes using label sets (canada_sf vs canada_hf) work: soft-fail findings
     are only reported while hard-fail findings block, and remediating the hard-fail violations
     turns the blocking pass green while the advisory pass keeps reporting.
-    Key syntax discovery: `--soft-fail` is a GLOBAL flag (`cortexcli --soft-fail code scan ...`);
-    placed after `code scan` (as the doc writes it) the command is rejected.
+    Syntax note: `--soft-fail` is a GLOBAL flag - `cortexcli --soft-fail code scan ...`.
 
 THE TERRAFORM SCENARIO (labs/t29/)
     src/             violating code: untagged S3 bucket, unencrypted RDS instance + EBS volume
@@ -18,17 +17,16 @@ THE RULE / POLICY MODEL
 
 THE SCAN MATRIX
     option-a              single pass -> blocks (exit 1), soft findings reported alongside
-    pass1-soft-fail-doc   `code scan ... --soft-fail` exactly as the doc writes it (informational)
     pass1-soft-fail       `cortexcli --soft-fail code scan ...` -> exit 0, everything reported
     pass2-hard-fail       `--blocked-only` -> exit 1, only canada_hf findings
     label-pass-sf / -hf   `--rule-metadata-filter rule.label=...` -> label-isolated passes
     remediated-*          canada_hf fixed -> hard-fail pass exits 0, canada_sf still reported
 
 DEBUG EVIDENCE
-    Every scan (except the verbatim doc-syntax job) runs with `cortexcli --log --log-level debug`
-    and LOG_LEVEL=DEBUG; each job saves job.log and wrapper-debug.log to its artifacts.
+    Every scan runs with `cortexcli --log --log-level debug` and LOG_LEVEL=DEBUG; each job saves
+    job.log and wrapper-debug.log to its artifacts.
 """
-from cortex_lab import DEBUG_ENV, Lab, LABS, fmt_findings, parse_cli_checks, require_tools, scan_script
+from cortex_lab import DEBUG_ENV, Lab, LABS, fmt_findings, require_tools, scan_script
 
 REPO_ID = "cortex-lab/t29-sf-hf-labels"
 BRANCH = "main"
@@ -95,8 +93,6 @@ def run_pipeline(lab: Lab):
         return pl.job(name, scan_script(cmd, pre=pre), stage=stage, allow_failure=allow_failure, env=DEBUG_ENV)
 
     scan_job("option-a-single-pass", f"{SCAN} {JSON_OUT}", stage="option-a")
-    # Doc fidelity: `--soft-fail` placed after the sub-command, exactly as the use-case doc writes it.
-    pl.job("pass1-soft-fail-doc", f"{SCAN} --soft-fail --output cli", stage="option-b", allow_failure=True)
     scan_job("pass1-soft-fail", f"{SOFT_FAIL_SCAN} {JSON_OUT}", stage="option-b", allow_failure=False)
     scan_job("pass2-hard-fail", f"{SCAN} --blocked-only {JSON_OUT}", stage="option-b")
     scan_job("label-pass-sf", f"{SCAN} --rule-metadata-filter rule.label={SF} {JSON_OUT}", stage="label-passes")
@@ -130,15 +126,6 @@ def verify(lab: Lab, pl):
               and all(x.blocked for x in f if x.check_id in hf_ids)
               and not any(x.blocked for x in f if x.check_id in sf_ids),
               fmt_findings(f, names))
-
-    doc = r["pass1-soft-fail-doc"]
-    doc_rejected = "flag provided but not defined" in doc.output or "Incorrect Usage" in doc.output
-    lab.check("Doc syntax `code scan ... --soft-fail` (flag after the sub-command)",
-              True, f"exit={doc.exit_code}; "
-              + ("rejected by cortexcli v0.111 -> --soft-fail is a GLOBAL flag: `cortexcli --soft-fail code scan ...`"
-                 if doc_rejected else
-                 f"accepted; {len(parse_cli_checks(doc.output))} findings printed"),
-              informational=True)
 
     f, got = rule_ids("pass1-soft-fail")
     lab.check("Pass 1 (soft-fail): exits 0 even though canada_hf would block",

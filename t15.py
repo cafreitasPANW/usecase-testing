@@ -26,8 +26,7 @@ DEBUG EVIDENCE
 """
 import re
 
-from cortex_lab import (DEBUG_ENV, Lab, LABS, explain_cli_error, fmt_findings, require_tools,
-                        scan_script)
+from cortex_lab import DEBUG_ENV, Lab, LABS, fmt_findings, require_tools, scan_script
 
 REPO_ID = "cortex-lab/t15-flag-parity"
 LABEL = "t15_prod_gate"
@@ -36,8 +35,6 @@ LABEL = "t15_prod_gate"
 # ==============================================================================================
 # 1. Scan commands
 # ==============================================================================================
-# NOTE: the use-case doc says `--framework terraform_plan`; cortexcli v0.111 only accepts
-# `terraformplan` (case-insensitive). The `doc-framework-value` job records that discrepancy.
 SCAN = ('cortexcli --log --log-level debug code scan --file tfplan.json --framework terraformplan '
         '--repo-root-for-plan-enrichment "$(pwd)" --repo-id "$REPO_ID" --branch "$BRANCH" --source CORTEX_CLI '
         '--output json --output-file-path "$ARTIFACTS/results.json"')
@@ -110,10 +107,8 @@ def main():
             return pl.job(name, scan_script(cmd), stage=stage, allow_failure=True,
                           env={**DEBUG_ENV, **(extra_env or {})})
 
-        doc_fw = scan_job("doc-framework-value",
-                          SCAN.replace("--framework terraformplan", "--framework terraform_plan"))
         base = scan_job("baseline-all-rules", SCAN)
-        doc_filter = scan_job("checkov-style-policy-metadata-filter",
+        checkov_filter = scan_job("checkov-style-policy-metadata-filter",
                               f"{SCAN} --policy-metadata-filter policy.label={LABEL}")
         label = scan_job("rule-metadata-filter-label", f"{SCAN} --rule-metadata-filter rule.label={LABEL}")
         skip_all = scan_job("skip-rule-APPSEC-wildcard", f"{SCAN} --skip-rule 'APPSEC*'")
@@ -137,9 +132,6 @@ def main():
                         f'--eval-tf-plan-after-unknown', stage="gate", extra_env=builtin_env)
 
         # ---------------------------------------------------------------- checks: baseline
-        lab.check("Doc value `--framework terraform_plan`", True,
-                  f"exit={doc_fw.exit_code}; {explain_cli_error(doc_fw.output)}",
-                  informational=True)
         builtin = [f for f in base_f if not f.is_custom]
         custom = [f for f in base_f if f.check_id in custom_ids]
         other_custom = [f for f in base_f if f.is_custom and f.check_id not in custom_ids]
@@ -165,9 +157,9 @@ def main():
                                     f"({tf_src[f.line_range[0] - 1].strip()})" for f in custom if f.line_range})))
 
         # --------------------------------------- checks: label filter (--policy-metadata-filter)
-        rejected = "flag provided but not defined" in doc_filter.output
+        rejected = "flag provided but not defined" in checkov_filter.output
         lab.check("Checkov flag `--policy-metadata-filter policy.label=...`", True,
-                  f"exit={doc_filter.exit_code}; " + ("not a cortexcli flag (v0.111) -> use "
+                  f"exit={checkov_filter.exit_code}; " + ("not a cortexcli flag (v0.111) -> use "
                                                       "`--rule-metadata-filter rule.label=<label>`"
                                                       if rejected else "accepted by cortexcli"),
                   informational=True)

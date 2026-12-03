@@ -31,8 +31,7 @@
     - the scan proceeds **without** the ignored flags, reports `AppSec rules → 0`, writes no results file
       and **exits 0** — a green pipeline with zero rules evaluated (silent gate bypass).
     Treat `AppSec rules → 0` in any CI log as a broken gate, not a clean result.
-- **The Terraform plan framework is `terraformplan`** (case-insensitive). `terraform_plan` is rejected with
-  `Invalid configuration — framework.0: Input should be 'TERRAFORM', 'TERRAFORMPLAN', …` (exit 2).
+- **The Terraform plan framework value is `terraformplan`** (case-insensitive).
 - **`--soft-fail` is a global flag:** `cortexcli --soft-fail code scan …`. Placed after `code scan`, it fails
   with `flag provided but not defined: -soft-fail`.
 - **macOS runners:** the bundled scanner may fail to load CA certificates (`pygit2 … OpenSSL error`). Export
@@ -186,200 +185,24 @@ Reference Documentation:
 
 ## [T18] Use Case: Connected Terraform Resources
 
-**Requirement:** Resolve relationships across resources in Terraform plans (e.g., Redis cache ↔ diagnostic
-settings) so findings are not missed (TAC 04186936).
+**Customer requirement:** Recognize the relationship between an Azure Redis cache and its diagnostic
+setting when they are defined in separate Terraform modules.
 
-**Current Status:** ⚠️ **Partially Supported** (validated: `t18.py`, 8/10 checks pass; the 2 failures are the
-cross-module relationship gap)
+The [T18 lab](t18.py) tests a sibling layout: a local Redis module exports its ID to a separate
+external `claranet/diagnostic-settings/azurerm` module. An unmonitored cache and a directly connected
+control distinguish missed relationships from ineffective scanning. The lab tests source and plan
+scans with module downloads, a custom download path, enrichment, deep analysis, and unknown-value
+handling. Full setup, evidence and interpretation are in the [customer walkthrough](T18-PRESENTATION.md).
 
-TAC 04186936 is an RFE, previously Prisma Cloud PANWRFE-I-1429. It reports two symptoms, which behave
-differently in cortexcli v0.111:
+**Result (2026-12-03, Cortex CLI 0.111.0):** All nine scans in which the diagnostic module was
+present flagged the monitored cache; the unmonitored and direct-reference controls behaved as
+expected. Neither external-module downloads nor the other tested flags resolved the relationship.
+The lab passed 4 of 13 checks, with two informational baselines.
 
-| TAC symptom | Status in cortexcli v0.111 |
-|---|---|
-| 1. "Unable to scan nested modules → false negatives on Redis cache" | ✅ **Resolved.** See below |
-| 2. "Unable to discover relationships between Redis cache and diagnostic settings" | ⚠️ **Resolved only when both resources are in the same module.** See below |
-
-All scans were re-validated with full debug logging (`LOG_LEVEL=DEBUG` for the embedded scanner plus
-`cortexcli --log --log-level debug`); the evidence quoted below is from those logs and from the JSON
-results, archived per scan under `labs/t18/.ci/pipeline-<id>/<job>/`.
-
-### Symptom 1: nested modules are scanned (resolved)
-
-- **Local modules:** Redis caches in nested local modules are scanned in every mode: plan, plan + enrichment,
-  directory, with or without `--deep-analysis`.
-
-  > **Proof:** the connection rule and built-in rules report findings on
-  > `module.platform.module.redis_unmonitored.azurerm_redis_cache.this` (two module levels deep) in every
-  > mode, and the debug logs list every nested resource as a scanned asset
-  > (`generate_asset_strong_id: module.platform.module.…`).
-- **Module variables:** values passed through module variables are resolved. The built-in public network
-  access rule (`APPSEC_AZURE_89`) fires on a nested cache whose `public_network_access_enabled = true` comes
-  from a module variable, and only on that cache.
-
-  > **Proof:** lab check "Nested modules are scanned …" passes in all five modes; `results.json` shows
-  > `APPSEC_AZURE_89` on `redis_unmonitored` only, although all five caches share the same module code and
-  > only differ in the variable value passed in.
-- **External modules, directory scans:** `--download-external-modules` downloads registry and Git modules to
-  `.external_modules` (or `--external-modules-download-path`), **including modules nested inside them**.
-  Their resources are then scanned. Validated with the registry module `claranet/redis/azurerm`, which nests
-  `claranet/diagnostic-settings/azurerm`. It needs outbound access to the Terraform Registry and GitHub.
-
-  > **Proof:** after the scan, `.external_modules/github.com/claranet/terraform-azurerm-redis/…` and
-  > `…/terraform-azurerm-diagnostic-settings/…` exist on disk, and 28 of the scan's 30 findings point at
-  > resources inside them (e.g. `APPSEC2_AZURE_1 module.redis_external.azurerm_storage_account.main
-  > /.external_modules/github.com/claranet/terraform-azurerm-redis/…/r-redis.tf`).
-- **External modules, plan scans (new finding):** a plan scan needs **no** `--download-external-modules` at
-  all. `terraform init` resolves registry/Git modules itself, so their resources — including resources of
-  modules nested inside them — are already expanded in `tfplan.json` and get scanned like any local resource.
-
-  > **Proof:** `terraform plan` of `labs/t18/external` lists
-  > `module.redis_external.azurerm_redis_cache.main` and
-  > `module.redis_external.module.diagnostics.azurerm_monitor_diagnostic_setting.main[0]` in
-  > `resource_changes`, and the plan scan (without any download flag) returns findings on those addresses.
-
-### Symptom 2: relationship discovery (partially resolved)
-
-This was validated with a custom IaC **connection** rule:
-
-```yaml
-definition:
-  and:
-    - cond_type: filter
-      attribute: resource_type
-      value: [azurerm_redis_cache]
-      operator: within
-    - cond_type: connection
-      resource_types: [azurerm_redis_cache]
-      connected_resource_types: [azurerm_monitor_diagnostic_setting]
-      operator: exists
-```
-
-Is the Redis cache recognised as connected to its diagnostic setting?
-
-| Where the diagnostic setting is defined | Plan scan (with or without enrichment / `--deep-analysis`) | Directory scan (with or without `--deep-analysis`) |
-|---|---|---|
-| Same module as the cache (root or child module) | ✅ connected | ✅ connected |
-| Parent module, `target_resource_id = module.<child>.id` | ❌ not connected (false positive) | ✅ connected |
-| Sibling module, cache ID passed via module output → variable (the TAC pattern) | ❌ not connected (false positive) | ❌ not connected (false positive) |
-| Nested child module of an external registry module (claranet/redis → claranet/diagnostic-settings) | ❌ not connected (false positive) | ✅ connected |
-
-**Impact:** when the relationship isn't discovered, a correctly monitored cache is reported, and blocks if
-the rule is in a Block CI policy, as having no diagnostic setting.
-
-> **Proof (connection-rule matrix, printed by `t18.py` on every run):**
->
-> ```text
-> mode                      control       bundle       parent      sibling  unmonitored
-> plan                 connected OK connected OK   flagged XX   flagged XX   flagged OK
-> plan-enriched        connected OK connected OK   flagged XX   flagged XX   flagged OK
-> plan-enriched-deep   connected OK connected OK   flagged XX   flagged XX   flagged OK
-> directory            connected OK connected OK connected OK   flagged XX   flagged OK
-> directory-deep       connected OK connected OK connected OK   flagged XX   flagged OK
-> ```
->
-> And for the external registry module: the plan scan flags
-> `module.redis_external.azurerm_redis_cache.main` (false positive) while the directory scan with
-> `--download-external-modules` reports it as connected.
-
-### Root cause (from the debug logs)
-
-Running the same scans with scanner debug logging (`LOG_LEVEL=DEBUG`) shows **why**: the two scan families
-build different resource graphs from the same infrastructure.
-
-| Scan | Graph construction logged by the scanner |
-|---|---|
-| plan (any variant) | `[TerraformLocalGraph] created 12 vertices` / `created 20 edges` — no further graph passes |
-| directory (any variant) | `Building graph from parsed module` → `created 44 vertices` / `created 68 edges` → `Building cross variable edges` → `Rendering variables, graph has 44 vertices and 68 edges` |
-| external scenario, plan | `created 4 vertices` / **`created 0 edges`** |
-| external scenario, directory | `created 103 vertices` / `created 147 edges` |
-
-- The **directory graph** includes variables, outputs and module calls as vertices (44 vertices for 11
-  resources) and runs a *cross-variable edge* pass that connects references across one module boundary —
-  which is why the `parent` layout resolves there.
-- The **plan graph** contains only resources and providers (12 vertices for the same code) and never runs
-  that pass. Any `target_resource_id` that travels through a module output or variable produces **no edge**,
-  so `parent`, `sibling` and the external module are all false positives. In the external scenario every
-  reference crosses a module boundary, so its plan graph literally has **zero edges**.
-- Neither family resolves the sibling pattern's **two-hop chain** (module output → parent input → module
-  variable), so `sibling` fails even in directory scans.
-
-### The failure is silent
-
-There is **no explicit signal** when a reference isn't resolved:
-
-- `results.json` contains `parsing_errors: null` in every scan mode — no parsing error is reported.
-- The debug logs contain no "unresolved reference" / "could not resolve" warning for the sibling layout.
-- Both sibling resources **are** scanned: they appear in `tfplan.json` (the scanner's input) and in the
-  scanner's debug asset log (`generate_asset_strong_id: module.platform.module.redis_diagnostics.…`), yet
-  the connection rule still fires on the sibling cache.
-
-The only observable symptom is the wrong verdict itself. Don't expect the CLI to warn when a connection
-rule silently fails to link resources.
-
-### What `--deep-analysis` does and doesn't do
-
-`--deep-analysis` ($CORTEX_CODE_DEEP_ANALYSIS) is a boolean flag. Used correctly (no value):
-
-- **Findings:** the plan scan returns an **identical** set of (rule, resource) findings with and without it.
-  The same is true for directory scans. It **doesn't** link a diagnostic setting to a Redis cache across module
-  boundaries.
-- **Graph:** the debug logs show the same graph with and without it (12 vertices / 20 edges for the plan
-  scan, 44 / 68 for the directory scan) — it adds no vertices and no edges.
-- **Source mapping:** combined with `--repo-root-for-plan-enrichment`, it **removes** the `.tf` source mapping
-  (2/28 findings mapped, versus 28/28 without it). See T19.
-
-### Recommended commands today
-
-**Plan scan** (resolved values; same-module relationships; external modules come in through the plan itself,
-no download flag needed):
-
-```bash
-cortexcli code scan \
-  --file tfplan.json \
-  --framework terraformplan \
-  --repo-root-for-plan-enrichment "$(pwd)" \
-  --repo-id "${REPO_ID}" --branch "${BRANCH}" --source "CORTEX_CLI"
-```
-
-**Source scan** (resolves parent ↔ child relationships, and pulls in remote modules):
-
-```bash
-cortexcli code scan \
-  --directory . \
-  --framework terraform \
-  --download-external-modules \
-  --repo-id "${REPO_ID}" --branch "${BRANCH}" --source "CORTEX_CLI"
-```
-
-To capture debug evidence for a support case, prefix the scan with the global log flags and set the
-scanner's log level:
-
-```bash
-LOG_LEVEL=DEBUG cortexcli --log --log-level debug code scan …
-# wrapper log: ~/.cortexcli/cortexcli-log/cortexcli-<id>.log
-# scanner debug (graph construction, assets, rules) is printed to stderr
-```
-
-### Workarounds until the RFE is delivered
-
-- **Same module:** define each `azurerm_monitor_diagnostic_setting` in the same module as the resource it
-  monitors. This is the only layout resolved in every scan mode.
-- **Parent module:** if the diagnostic setting lives in a parent module, use a directory (source) scan for the
-  relationship rule.
-- **External registry modules:** for relationship rules, scan as a directory with
-  `--download-external-modules`. In plan scans, relationships spanning the registry module's nested modules
-  are false positives (same limitation as above).
-- **Sibling modules:** relationship rules will produce false positives. Keep such rules in a report-only
-  policy, or handle exceptions per resource, until fixed.
-- **Escalate** the RFE using `t18.py` as a self-contained reproducer. It runs a real `terraform plan` with a
-  mocked Azure identity and needs no Azure subscription.
-
-Reference Documentation:
-
-- [Cortex CLI Application Security command-line reference](https://cortex-docs.paloaltonetworks.com/cortex-cli/cortex-cli-for-code-security/cortex-cli-application-security-command-line-reference)
-- [Application Security Rules](https://cortex-docs.paloaltonetworks.com/application-security/application-security-posture-management-aspm/application-security-rules)
-- [AppSec Rule API](https://cortex-docs.paloaltonetworks.com/xsiam-api/aspm-cicd-and-application-security/rules)
+**Proof:** The plan's module configuration records `module.monitored.id` as the external diagnostic
+module's input and the Redis resource ID as the module output. Each scan archives its findings,
+debug log and any downloaded module under `labs/t18/.ci/pipeline-<id>/`. The current run's outcomes
+are recorded in `labs/t18/.ci/last-run-summary.json`.
 
 ---
 
@@ -411,7 +234,7 @@ block and line range, including `for_each` instances. `file_path` still reports 
 
 **Known gap with `--deep-analysis`:** adding `--deep-analysis` (or `--deep-analysis=true`) to an enriched plan
 scan keeps the same findings, but **loses the `.tf` line ranges and code blocks** (2/72 findings mapped,
-versus 72/72 without it). It also adds no cross-resource findings (see T18). Leave it out until the gap is
+versus 72/72 without it). Leave it out until the gap is
 fixed.
 
 > **Proof (from the validated lab run):**
@@ -427,7 +250,7 @@ fixed.
 > - Debug logs: all plan scans build the same resource graph (`10 vertices, 12 edges`) with or without
 >   `--deep-analysis`; the static scan builds a different one (`9 vertices, 9 edges`) from the raw `.tf`.
 
-> ⚠️ **`--deep-analysis true` (the doc's syntax) can silently disable the gate.** In the lab, the stray
+> ⚠️ **`--deep-analysis true` (incorrect boolean syntax) can silently disable the gate.** In the lab, the stray
 > `true` ended flag parsing, `--repo-id`/`--output-file-path` were discarded, the scan ran with
 > `AppSec rules → 0`, wrote no results file and **exited 0**. An earlier run of the identical command
 > instead failed loudly (exit 2, ``Input `repo-id` is missing``), so the failure mode is not even stable.
@@ -581,7 +404,6 @@ cortexcli code scan --directory . --repo-id "${REPO_ID}" --branch "${BRANCH}" --
 |---|---|---|
 | Option A, violations of both label sets | 1 | `canada_hf` = BLOCK, `canada_sf` = report |
 | Option B Pass 1 (`cortexcli --soft-fail code scan`) | 0 | Both label sets reported |
-| Option B Pass 1 written as `code scan … --soft-fail` | 2 | `flag provided but not defined: -soft-fail` |
 | Option B Pass 2 (`--blocked-only`) | 1 | Only `canada_hf` findings |
 | Option C `rule.label=canada_sf` / `rule.label=canada_hf` | 0 / 1 | Only the selected label set |
 | After fixing the `canada_hf` violations: Pass 1 / Pass 2 | 0 / 0 | `canada_sf` still reported; nothing blocking |

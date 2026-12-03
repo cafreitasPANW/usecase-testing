@@ -424,7 +424,7 @@ class Lab:
 
 
 def explain_cli_error(output: str) -> str:
-    """Explain why a documented cortexcli command line was rejected (cortexcli v0.111 behaviour)."""
+    """Explain why a cortexcli command line was rejected (cortexcli v0.111 behaviour)."""
     if "flag provided but not defined" in output:
         flag = re.search(r"flag provided but not defined: (\S+)", output)
         return f"flag {flag.group(1) if flag else ''} is not defined for this (sub)command"
@@ -434,18 +434,6 @@ def explain_cli_error(output: str) -> str:
     if "INVALID_INPUT" in output or "Invalid configuration" in output or "Input should be" in output:
         return "`--framework terraform_plan` rejected -> use `--framework terraformplan`"
     return "accepted"
-
-
-def parse_cli_checks(text: str) -> list[tuple[str, str]]:
-    """Extract (check_id, resource) pairs from `--output cli` text."""
-    out, current = [], None
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith("Check: "):
-            current = line[len("Check: "):].split(":", 1)[0].strip()
-        elif line.startswith("FAILED for resource:") and current:
-            out.append((current, line.split(":", 1)[1].strip()))
-    return out
 
 
 def fmt_findings(findings: list[Finding] | None, rule_names: dict[str, str] | None = None) -> str:

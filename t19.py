@@ -15,16 +15,15 @@ THE TERRAFORM SCENARIO (labs/t19/tf)
       C3  aws_s3_bucket_public_access_block block_public_acls (for_each; the "assets" instance is public)
 
 THE SCAN MATRIX
-    doc-command              the exact command from the use-case doc (informational; it fails)
-    plan-deep-scan           corrected doc command: terraformplan + --deep-analysis + enrichment
+    plan-deep-scan           the full pipeline command: terraformplan + --deep-analysis + enrichment
     plan-enriched-scan       the same without --deep-analysis (source-mapping comparison)
-    plan-deep-scan-space-true  `--deep-analysis true` (the doc's broken boolean syntax)
+    plan-deep-scan-space-true  `--deep-analysis true` - incorrect boolean syntax, a dangerous pitfall
     plan-scan-no-enrichment  baseline: findings point at tfplan.json
     static-source-scan       baseline: raw .tf scan gives a different (wrong) answer
 
 DEBUG EVIDENCE
-    Every scan (except the verbatim doc command) runs with `cortexcli --log --log-level debug` and
-    LOG_LEVEL=DEBUG; each job saves job.log (scanner debug) and wrapper-debug.log to its artifacts.
+    Every scan runs with `cortexcli --log --log-level debug` and LOG_LEVEL=DEBUG; each job saves
+    job.log (scanner debug) and wrapper-debug.log to its artifacts.
 """
 import json
 
@@ -45,25 +44,8 @@ terraform show -json tfplan.binary > tfplan.json
 cp tfplan.json "$ARTIFACTS/"
 """
 
-# Verbatim from the use-case document (step 3). Kept untouched - including the rejected
-# `terraform_plan` framework name and the broken `--deep-analysis true` syntax - so the lab
-# records how it fails; informational only.
-DOC_COMMAND = """cortexcli \\
-  --api-base-url "${CORTEX_API_URL}" \\
-  --api-key "${CORTEX_API_KEY}" \\
-  --api-key-id "${CORTEX_API_KEY_ID}" \\
-  code scan \\
-  --file tfplan.json \\
-  --framework terraform_plan \\
-  --repo-root-for-plan-enrichment "$(pwd)" \\
-  --deep-analysis true \\
-  --repo-id "${CI_REPO_OWNER}/${CI_REPO_NAME}" \\
-  --branch "${CI_COMMIT_BRANCH}" \\
-  --source "CORTEX_CLI"
-"""
-
-# Same command with the two corrections cortexcli v0.111 needs (`terraformplan`, boolean flag
-# syntax), plus debug logging and JSON output for the assertions.
+# The pipeline's scan command: plan framework (`terraformplan`), plan->source enrichment and
+# `--deep-analysis` (correct boolean syntax), plus debug logging and JSON output for the assertions.
 DEEP_SCAN = """cortexcli \\
   --log --log-level debug \\
   --api-base-url "${CORTEX_API_URL}" \\
@@ -148,8 +130,6 @@ def main():
             lab.check("terraform plan produced tfplan.json", False, tf.output[-2000:])
             raise SystemExit(lab.report())
 
-        doc = pl.job("doc-command", DOC_COMMAND, stage="scan", allow_failure=True)
-
         def scan_job(name, cmd, *, stage="scan"):
             return pl.job(name, scan_script(cmd), stage=stage, allow_failure=True, env=DEBUG_ENV)
 
@@ -167,7 +147,6 @@ def main():
 
         def explain(job):
             return explain_cli_error(job.output)
-        lab.check("Doc command as written", True, f"exit={doc.exit_code}; {explain(doc)}", informational=True)
 
         df = deep.findings()
         mine = [f for f in df or [] if f.check_id in custom_ids]
@@ -211,7 +190,7 @@ def main():
         # Depending on backend validation this either fails loudly (exit 2, "Input repo-id is
         # missing") or - worse - scans with 0 AppSec rules and exits 0: a silent gate bypass.
         silent_bypass = dt is None and deep_true.exit_code == 0
-        lab.check("`--deep-analysis true` (space-separated, as in the doc)", True,
+        lab.check("`--deep-analysis true` (incorrect boolean syntax)", True,
                   f"exit={deep_true.exit_code}; "
                   + ("same results as `--deep-analysis`" if same else
                      "SILENT GATE BYPASS: `true` ends flag parsing, every later flag (--repo-id, --output…) "
